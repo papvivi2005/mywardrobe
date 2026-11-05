@@ -24,11 +24,20 @@ const palette = {
 
 const COLOR_DETECTION_VERSION = 5;
 const styleLabels = { casual: "Casual", work: "Work", evening: "Evening", sport: "Sport" };
+const occasionColors = {
+  casual: ["blue", "green", "white", "gray", "beige", "pink", "yellow"],
+  work: ["black", "gray", "navy", "blue", "brown", "beige", "cream", "white"],
+  evening: ["black", "burgundy", "red", "purple", "magenta", "navy"],
+  sport: ["blue", "cyan", "turquoise", "green", "red", "orange", "yellow", "white"],
+};
 const wardrobe = { tops: [], bottoms: [], shoes: [] };
+const userProfile = { name: "My profile", preferredOccasion: "casual" };
 let currentPhotoUrl = null;
 let selectedOutfitId = null;
 let activeFitTarget = "tops";
 let uploadStatusTimer = null;
+let outfitsStarted = false;
+let profilePhotoUrl = null;
 const fitSettings = {
   tops: { x: 0, y: 0, scale: 1 },
   bottoms: { x: 0, y: 0, scale: 1 },
@@ -59,6 +68,37 @@ const uploadInputs = {
 document.querySelector("#todayLabel").textContent = new Intl.DateTimeFormat("en-GB", {
   weekday: "short", day: "numeric", month: "short",
 }).format(new Date());
+
+const profileDialog = document.querySelector("#profileDialog");
+const profileForm = document.querySelector("#profileForm");
+const profileNameInput = document.querySelector("#profileName");
+const profileOccasionInput = document.querySelector("#profileOccasion");
+const profilePhotoUpload = document.querySelector("#profilePhotoUpload");
+const profileSaveStatus = document.querySelector("#profileSaveStatus");
+
+for (const button of [document.querySelector("#openProfileButton"), document.querySelector("#topProfileButton")]) {
+  button.addEventListener("click", () => {
+    profileNameInput.value = userProfile.name;
+    profileOccasionInput.value = userProfile.preferredOccasion;
+    profileSaveStatus.textContent = "";
+    profileDialog.showModal();
+  });
+}
+for (const button of [document.querySelector("#closeProfileButton"), document.querySelector("#cancelProfileButton")]) {
+  button.addEventListener("click", () => profileDialog.close());
+}
+profileForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void saveProfile();
+});
+profilePhotoUpload.addEventListener("change", () => {
+  const [file] = profilePhotoUpload.files;
+  profilePhotoUpload.value = "";
+  if (file) void saveProfilePhoto(file);
+});
+document.querySelector("#removeProfilePhoto").addEventListener("click", () => {
+  void removeProfilePhoto();
+});
 
 for (const [category, input] of Object.entries(uploadInputs)) {
   input.addEventListener("change", () => addFiles(category, input.files));
@@ -99,9 +139,6 @@ elements.clearPhoto.addEventListener("click", () => {
 });
 
 elements.occasionSelect.addEventListener("change", renderOutfits);
-document.querySelector("#addItemsButton").addEventListener("click", () => {
-  uploadInputs.tops.click();
-});
 for (const tab of document.querySelectorAll("[data-app-view]")) {
   tab.addEventListener("click", () => switchAppView(tab.dataset.appView));
 }
@@ -118,6 +155,16 @@ document.querySelector("#outfitsStep").addEventListener("click", () => {
   document.querySelector("#recommendationsTitle").scrollIntoView({ behavior: "smooth", block: "center" });
 });
 document.querySelector("#demoButton").addEventListener("click", loadDemoWardrobe);
+document.querySelector("#startOutfitsButton").addEventListener("click", () => {
+  if (!wardrobe.tops.length || !wardrobe.bottoms.length) {
+    setUploadStatus("Add at least one top and one pair of trousers before starting.", "error");
+    return;
+  }
+  outfitsStarted = true;
+  document.querySelector("#wardrobeHint").textContent = getWardrobeStatus();
+  renderOutfits();
+  switchAppView("outfits");
+});
 document.querySelector("#homeGetStarted").addEventListener("click", () => switchAppView("wardrobe"));
 document.querySelector("#stepAddClothes").addEventListener("click", () => {
   switchAppView("wardrobe");
@@ -192,6 +239,9 @@ function setActiveFitTarget(category) {
   for (const tab of document.querySelectorAll("[data-fit-target]")) {
     tab.classList.toggle("active", tab.dataset.fitTarget === category);
   }
+  for (const [overlayCategory, overlay] of Object.entries(fitOverlays)) {
+    overlay.style.zIndex = overlayCategory === category ? "4" : "";
+  }
   const scale = Math.round(fitSettings[category].scale * 100);
   elements.fitScale.value = scale;
   elements.fitScaleValue.value = `${scale}%`;
@@ -208,6 +258,7 @@ function applyFitSettings(category) {
 
 async function addFiles(category, files) {
   const imageFiles = Array.from(files).filter((file) => file.type.startsWith("image/"));
+  if (imageFiles.length) outfitsStarted = false;
   const failedCutouts = [];
   let storageFailed = false;
   for (const [index, file] of imageFiles.entries()) {
@@ -260,7 +311,60 @@ async function removeImageBackground(file) {
   if (!response.ok) throw new Error(`Background removal returned ${response.status}`);
   const cutout = await response.blob();
   if (cutout.type !== "image/png") throw new Error("Background service did not return a transparent PNG");
-  return cutout;
+  return trimTransparentBounds(cutout);
+}
+
+async function trimTransparentBounds(blob) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const scanScale = Math.min(1, 512 / Math.max(bitmap.width, bitmap.height));
+    const scanCanvas = document.createElement("canvas");
+    scanCanvas.width = Math.max(1, Math.round(bitmap.width * scanScale));
+    scanCanvas.height = Math.max(1, Math.round(bitmap.height * scanScale));
+    const scanContext = scanCanvas.getContext("2d", { willReadFrequently: true });
+    if (!scanContext) throw new Error("Could not inspect the garment cutout.");
+    scanContext.drawImage(bitmap, 0, 0, scanCanvas.width, scanCanvas.height);
+    const pixels = scanContext.getImageData(0, 0, scanCanvas.width, scanCanvas.height).data;
+    let minX = scanCanvas.width;
+    let minY = scanCanvas.height;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < scanCanvas.height; y += 1) {
+      for (let x = 0; x < scanCanvas.width; x += 1) {
+        if (pixels[(y * scanCanvas.width + x) * 4 + 3] < 16) continue;
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+    if (maxX < minX || maxY < minY) return blob;
+
+    const left = Math.max(0, Math.floor(minX / scanScale) - Math.round(bitmap.width * 0.015));
+    const top = Math.max(0, Math.floor(minY / scanScale) - Math.round(bitmap.height * 0.015));
+    const right = Math.min(bitmap.width, Math.ceil((maxX + 1) / scanScale) + Math.round(bitmap.width * 0.015));
+    const bottom = Math.min(bitmap.height, Math.ceil((maxY + 1) / scanScale) + Math.round(bitmap.height * 0.015));
+    const width = right - left;
+    const height = bottom - top;
+    if (width === bitmap.width && height === bitmap.height) return blob;
+
+    const croppedCanvas = document.createElement("canvas");
+    croppedCanvas.width = width;
+    croppedCanvas.height = height;
+    const croppedContext = croppedCanvas.getContext("2d");
+    if (!croppedContext) throw new Error("Could not crop the garment cutout.");
+    croppedContext.imageSmoothingEnabled = true;
+    croppedContext.imageSmoothingQuality = "high";
+    croppedContext.drawImage(bitmap, left, top, width, height, 0, 0, width, height);
+    return await new Promise((resolve, reject) => {
+      croppedCanvas.toBlob((croppedBlob) => {
+        if (croppedBlob) resolve(croppedBlob);
+        else reject(new Error("Could not encode the cropped garment cutout."));
+      }, "image/png");
+    });
+  } finally {
+    bitmap.close();
+  }
 }
 
 async function detectDominantColor(blob) {
@@ -353,6 +457,77 @@ function updatePhotoAspect() {
   }
 }
 
+async function saveProfile() {
+  const updatedProfile = {
+    name: profileNameInput.value.trim(),
+    preferredOccasion: profileOccasionInput.value,
+  };
+  if (!updatedProfile.name) {
+    profileNameInput.setCustomValidity("Enter your name.");
+    profileNameInput.reportValidity();
+    return;
+  }
+  profileNameInput.setCustomValidity("");
+  try {
+    await putRecord("profile", { id: "details", ...updatedProfile });
+    Object.assign(userProfile, updatedProfile);
+    renderProfile();
+    profileDialog.close();
+  } catch (error) {
+    console.error("Profile could not be saved", error);
+    document.querySelector("#profileSaveStatus").textContent = "Could not save your profile. Please try again.";
+  }
+}
+
+async function saveProfilePhoto(file) {
+  if (!file.type.startsWith("image/")) {
+    profileSaveStatus.textContent = "Choose an image file for your profile photo.";
+    return;
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    profileSaveStatus.textContent = "Choose a profile photo smaller than 8 MB.";
+    return;
+  }
+  try {
+    await putRecord("profile", { id: "avatar", blob: file });
+    if (profilePhotoUrl) URL.revokeObjectURL(profilePhotoUrl);
+    profilePhotoUrl = URL.createObjectURL(file);
+    renderProfile();
+    profileSaveStatus.textContent = "Profile photo saved on this device.";
+  } catch (error) {
+    console.error("Profile photo could not be saved", error);
+    profileSaveStatus.textContent = "Could not save your profile photo. Please try again.";
+  }
+}
+
+async function removeProfilePhoto() {
+  try {
+    await deleteRecord("profile", "avatar");
+    if (profilePhotoUrl) URL.revokeObjectURL(profilePhotoUrl);
+    profilePhotoUrl = null;
+    renderProfile();
+    profileSaveStatus.textContent = "Profile photo removed.";
+  } catch (error) {
+    console.error("Profile photo could not be removed", error);
+    profileSaveStatus.textContent = "Could not remove your profile photo. Please try again.";
+  }
+}
+
+function renderProfile() {
+  const initial = Array.from(userProfile.name.trim())[0]?.toLocaleUpperCase() || "M";
+  const occasion = styleLabels[userProfile.preferredOccasion] || styleLabels.casual;
+  document.querySelector("#profileInitials").textContent = initial;
+  document.querySelector("#topProfileInitials").textContent = initial;
+  document.querySelector("#profileDisplayName").textContent = userProfile.name;
+  document.querySelector("#profileSummary").textContent = `${occasion} style`;
+  for (const image of [document.querySelector("#profilePhoto"), document.querySelector("#topProfilePhoto")]) {
+    image.hidden = !profilePhotoUrl;
+    if (profilePhotoUrl) image.src = profilePhotoUrl;
+    else image.removeAttribute("src");
+  }
+  document.querySelector("#removeProfilePhoto").hidden = !profilePhotoUrl;
+}
+
 function loadDemoWardrobe() {
   if (Object.values(wardrobe).some((items) => items.length)) return;
   const image = (id) => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=500&q=75`;
@@ -363,6 +538,7 @@ function loadDemoWardrobe() {
     { id: "demo-shoe-2", name: "Black shoes", src: image("photo-1549298916-b41d501d3772"), color: "black", style: "work" },
     { id: "demo-shoe-3", name: "White sneakers", src: image("photo-1600185365483-26d7a4cc7519"), color: "white", style: "sport" },
   );
+  outfitsStarted = true;
   renderWardrobe();
   renderOutfits();
   switchAppView("outfits");
@@ -398,7 +574,7 @@ function renderWardrobe() {
     list.replaceChildren();
     const items = wardrobe[category];
     document.getElementById(statCountId).textContent = items.length;
-    document.getElementById(groupCountId).textContent = category === "shoes" ? `${items.length} / 3` : items.length;
+    document.getElementById(groupCountId).textContent = items.length;
     if (!items.length) {
       const empty = document.createElement("div");
       empty.className = "category-empty";
@@ -444,6 +620,8 @@ function makeWardrobeItem(category, item) {
   remove.addEventListener("click", () => {
     if (item.src.startsWith("blob:")) URL.revokeObjectURL(item.src);
     wardrobe[category] = wardrobe[category].filter((entry) => entry.id !== item.id);
+    outfitsStarted = false;
+    selectedOutfitId = null;
     void deleteRecord("items", item.id).catch(() => setUploadStatus("Item removed, but could not be deleted from saved storage.", "error"));
     renderWardrobe();
     renderOutfits();
@@ -456,21 +634,26 @@ function getWardrobeStatus() {
   const tops = wardrobe.tops.length;
   const bottoms = wardrobe.bottoms.length;
   const shoes = wardrobe.shoes.length;
-  if (!tops && !bottoms && !shoes) return "Add equal numbers of tops and trousers, plus 3 pairs of shoes.";
-  if (tops !== bottoms) return `Add equal numbers of tops and trousers (${tops} tops, ${bottoms} trousers).`;
-  if (shoes !== 3) return `Add 3 pairs of shoes to complete your wardrobe (${shoes} of 3).`;
-  return `Your wardrobe is ready: ${tops} tops, ${bottoms} trousers, and 3 pairs of shoes.`;
+  if (!tops && !bottoms && !shoes) return "Add as many tops, trousers, and shoes as you like. Press Start when you're ready; at least one top and one pair of trousers are needed.";
+  if (!tops || !bottoms) return `Add at least one ${!tops ? "top" : "pair of trousers"} to create outfits. You can add any number of each item; shoes are optional.`;
+  const shoeCount = shoes ? `, and ${shoes} ${shoes === 1 ? "pair" : "pairs"} of shoes` : "";
+  if (outfitsStarted) return `Outfits generated from ${tops} tops and ${bottoms} pairs of trousers${shoeCount}. Add more items and press Start again to refresh.`;
+  return `You have ${tops} tops and ${bottoms} pairs of trousers${shoeCount}. Add any more items you like, then press Start.`;
 }
 
 function scoreOutfit(top, bottom, shoes, occasion) {
-  let score = 55;
-  score += colorHarmony(top.color, bottom.color);
-  score += colorHarmony(top.color, shoes.color);
-  score += colorHarmony(bottom.color, shoes.color);
-  for (const item of [top, bottom, shoes]) {
-    score += item.style === occasion ? 8 : item.style === "casual" ? 3 : -2;
+  const items = [top, bottom, shoes].filter(Boolean);
+  let score = 50;
+  for (const item of items) {
+    score += item.style === occasion ? 20 : -8;
+    if (occasionColors[occasion].includes(item.color)) score += 6;
   }
-  return Math.max(50, Math.min(99, score));
+  for (let index = 0; index < items.length; index += 1) {
+    for (let otherIndex = index + 1; otherIndex < items.length; otherIndex += 1) {
+      score += colorHarmony(items[index].color, items[otherIndex].color);
+    }
+  }
+  return score;
 }
 
 function colorHarmony(first, second) {
@@ -482,28 +665,51 @@ function colorHarmony(first, second) {
 }
 
 function getOutfits() {
-  if (wardrobe.tops.length !== wardrobe.bottoms.length || !wardrobe.tops.length || wardrobe.shoes.length !== 3) return [];
+  if (!outfitsStarted || !wardrobe.tops.length || !wardrobe.bottoms.length) return [];
   const occasion = elements.occasionSelect.value;
   const outfits = [];
+  const shoesOptions = wardrobe.shoes.length ? wardrobe.shoes : [null];
   for (const top of wardrobe.tops) {
     for (const bottom of wardrobe.bottoms) {
-      for (const shoes of wardrobe.shoes) {
+      for (const shoes of shoesOptions) {
         outfits.push({
-          id: `${top.id}|${bottom.id}|${shoes.id}`,
+          id: `${top.id}|${bottom.id}|${shoes?.id ?? "no-shoes"}`,
           top, bottom, shoes,
           score: scoreOutfit(top, bottom, shoes, occasion),
         });
       }
     }
   }
-  return outfits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  return assignUniqueOutfitTitles(outfits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)));
+}
+
+function assignUniqueOutfitTitles(outfits) {
+  const qualities = [
+    "Standout", "Balanced", "Effortless", "Fresh", "Polished", "Playful",
+    "Classic", "Bold", "Relaxed", "Refined", "Modern", "Striking",
+    "Versatile", "Timeless", "Chic", "Confident", "Easygoing", "Signature",
+  ];
+  const titleTypes = ["look", "pairing", "style", "mix", "edit", "ensemble", "combination", "match"];
+  for (const [rank, outfit] of outfits.entries()) {
+    let value = rank;
+    const descriptors = [];
+    do {
+      descriptors.unshift(qualities[value % qualities.length]);
+      value = Math.floor(value / qualities.length) - 1;
+    } while (value >= 0);
+    outfit.title = `${descriptors.join(" ")} ${titleTypes[rank % titleTypes.length]}`;
+  }
+  return outfits;
 }
 
 function renderOutfits() {
   const outfits = getOutfits();
   updateGettingStarted(outfits);
   document.querySelector("#comboCount").textContent = outfits.length;
-  document.querySelector("#resultsLabel").textContent = "ALL OUTFITS";
+  const occasion = elements.occasionSelect.value;
+  const occasionLabel = elements.occasionSelect.selectedOptions[0].textContent;
+  document.querySelector(".recommendation-intro").textContent =
+    `Outfits ranked for ${occasionLabel.toLowerCase()}, using your item styles and colors.`;
   elements.outfitList.replaceChildren();
   if (!outfits.length) {
     const empty = document.createElement("div");
@@ -514,7 +720,9 @@ function renderOutfits() {
     const title = document.createElement("strong");
     title.textContent = "Your first outfit is waiting";
     const message = document.createElement("p");
-    message.textContent = getWardrobeStatus();
+    message.textContent = outfitsStarted
+      ? getWardrobeStatus()
+      : "Add any number of tops, trousers, and shoes, then press Start to create your outfits.";
     empty.append(symbol, title, message);
     elements.outfitList.append(empty);
     selectedOutfitId = null;
@@ -522,15 +730,15 @@ function renderOutfits() {
     return;
   }
   if (!outfits.some((outfit) => outfit.id === selectedOutfitId)) selectedOutfitId = outfits[0].id;
-  for (const [index, outfit] of outfits.entries()) {
+  for (const outfit of outfits) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = `outfit-card${outfit.id === selectedOutfitId ? " selected" : ""}`;
-    button.setAttribute("aria-label", `Select ${outfitName(outfit, index)}`);
+    button.setAttribute("aria-label", `Select ${outfitName(outfit)}`);
     button.addEventListener("click", () => selectOutfit(outfit));
     const thumbs = document.createElement("span");
     thumbs.className = "outfit-thumbs";
-    for (const item of [outfit.top, outfit.bottom, outfit.shoes]) {
+    for (const item of [outfit.top, outfit.bottom, outfit.shoes].filter(Boolean)) {
       const image = document.createElement("img");
       image.src = item.src;
       image.alt = "";
@@ -540,18 +748,18 @@ function renderOutfits() {
     details.className = "outfit-details";
     const title = document.createElement("span");
     title.className = "outfit-title";
-    title.textContent = outfitName(outfit, index);
+    title.textContent = outfitName(outfit);
     details.append(title);
     button.append(thumbs, details);
     elements.outfitList.append(button);
   }
   const selected = outfits.find((outfit) => outfit.id === selectedOutfitId);
-  if (selected) updateOutfitPreview(selected, outfits.indexOf(selected));
+  if (selected) updateOutfitPreview(selected);
 }
 
 function updateGettingStarted(outfits = getOutfits()) {
   const photoDone = Boolean(currentPhotoUrl);
-  const wardrobeDone = wardrobe.tops.length > 0 && wardrobe.tops.length === wardrobe.bottoms.length && wardrobe.shoes.length === 3;
+  const wardrobeDone = outfitsStarted;
   const steps = [
     [document.querySelector("#photoStep"), photoDone],
     [document.querySelector("#wardrobeStep"), wardrobeDone],
@@ -566,9 +774,8 @@ function updateGettingStarted(outfits = getOutfits()) {
   document.querySelector("#demoButton").hidden = Object.values(wardrobe).some((items) => items.length);
 }
 
-function outfitName(outfit, index) {
-  const names = ["Balanced look", "Everyday edit", "Color story", "Effortless style"];
-  return index === 0 ? "Top recommendation" : names[(index - 1) % names.length];
+function outfitName(outfit) {
+  return outfit.title;
 }
 
 function selectOutfit(outfit) {
@@ -576,14 +783,19 @@ function selectOutfit(outfit) {
   renderOutfits();
 }
 
-function updateOutfitPreview(outfit, index) {
+function updateOutfitPreview(outfit) {
   elements.topOverlay.src = outfit.top.src;
   elements.bottomOverlay.src = outfit.bottom.src;
-  elements.shoesOverlay.src = outfit.shoes.src;
   elements.topOverlay.classList.add("visible");
   elements.bottomOverlay.classList.add("visible");
-  elements.shoesOverlay.classList.add("visible");
-  document.querySelector("#selectedLookName").textContent = outfitName(outfit, index);
+  if (outfit.shoes) {
+    elements.shoesOverlay.src = outfit.shoes.src;
+    elements.shoesOverlay.classList.add("visible");
+  } else {
+    elements.shoesOverlay.classList.remove("visible");
+    elements.shoesOverlay.removeAttribute("src");
+  }
+  document.querySelector("#selectedLookName").textContent = outfitName(outfit);
   document.querySelector("#previewLabel").textContent = "OUTFIT PREVIEW";
 }
 
@@ -652,10 +864,22 @@ async function getRecord(storeName, id) {
 
 async function restoreSavedWardrobe() {
   try {
-    const [savedItems, savedProfile] = await Promise.all([
+    const [savedItems, savedProfile, savedDetails, savedAvatar] = await Promise.all([
       getAllRecords("items"),
       getRecord("profile", "person"),
+      getRecord("profile", "details"),
+      getRecord("profile", "avatar"),
     ]);
+    if (savedAvatar?.blob) profilePhotoUrl = URL.createObjectURL(savedAvatar.blob);
+    if (savedDetails) {
+      userProfile.name = typeof savedDetails.name === "string" && savedDetails.name.trim()
+        ? savedDetails.name.trim()
+        : userProfile.name;
+      userProfile.preferredOccasion = styleLabels[savedDetails.preferredOccasion]
+        ? savedDetails.preferredOccasion
+        : userProfile.preferredOccasion;
+    }
+    renderProfile();
     for (const record of savedItems) {
       if (!wardrobe[record.category] || !record.assetBlob) continue;
       let restoredRecord = record;
